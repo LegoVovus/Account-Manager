@@ -1,3 +1,10 @@
+"""Catplay Account Manager.
+
+Stores account data (email, cookies, Better Auth token) in accounts/<Name>/.
+Login/registration is done manually in a fresh browser window; after the
+session cookie appears, the data is saved automatically.
+"""
+
 import json
 import os
 import re
@@ -5,12 +12,16 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
+
 BASE_DIR = Path(__file__).resolve().parent
 ACCOUNTS_DIR = BASE_DIR / "accounts"
 DOMEN = os.getenv("CATPLAY_DOMEN", "catplay.org")
 HOME_URL = f"https://{DOMEN}/"
+CLAIM_URL = f"https://{DOMEN}/api/rewards/claim"
 AUTH_COOKIE = "__Secure-better-auth.session_token"
 LOGIN_TIMEOUT = int(os.getenv("ACCOUNT_MANAGER_TIMEOUT", "600"))
+CLAIM_TIMEOUT = (5, 15)
 
 
 def now_iso():
@@ -239,6 +250,91 @@ def open_in_browser(account):
                 pass
 
 
+def build_claim_session(account):
+    auth = (account.get("better_auth") or "").strip()
+    if not auth:
+        return None, "нет better_auth токена"
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": account.get("user_agent") or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": f"https://{DOMEN}",
+        "Content-Type": "application/json",
+        "Origin": f"https://{DOMEN}",
+    })
+    session.cookies.set(AUTH_COOKIE, auth, domain=DOMEN)
+    cf = (account.get("cf_clearance") or "").strip()
+    if cf:
+        session.cookies.set("cf_clearance", cf, domain=DOMEN)
+    return session, None
+
+
+def claim_rewards(account):
+    session, error = build_claim_session(account)
+    if error:
+        return {"ok": False, "message": error}
+
+    try:
+        response = session.get(CLAIM_URL, timeout=CLAIM_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"ok": False, "message": f"ошибка запроса: {exc}"}
+
+    if response.status_code in (401, 403):
+        return {"ok": False, "message": f"HTTP {response.status_code} - нужно обновить вход (пункт 2)"}
+    if response.status_code != 200:
+        text = response.text[:200].replace("\n", " ")
+        return {"ok": False, "message": f"HTTP {response.status_code}: {text}"}
+
+    try:
+        data = response.json()
+    except ValueError:
+        return {"ok": False, "message": "сервер вернул не JSON"}
+
+    can_claim = data.get("canClaim")
+    reward = data.get("rewardAmount", "?")
+    time_remaining = data.get("timeRemaining")
+    next_claim_at = data.get("nextClaimAt")
+
+    if can_claim is True:
+        return {"ok": True, "message": f"получено: {reward}", "data": data}
+    if can_claim is False:
+        extra = ""
+        if isinstance(time_remaining, (int, float)) and time_remaining > 0:
+            hours = time_remaining / 1000 / 3600
+            extra = f", осталось ~{hours:.2f} ч"
+        elif next_claim_at:
+            extra = f", next: {next_claim_at}"
+        return {"ok": True, "message": f"уже забрано{extra}", "data": data}
+    return {"ok": False, "message": f"неожиданный ответ: {data}"}
+
+
+def claim_rewards_menu(accounts):
+    if not accounts:
+        print("  Нет аккаунтов для клейма.")
+        return
+
+    print("\n--- Daily rewards ---")
+    print("  Выбор аккаунтов: 1 | 1-3 | 1,3,5 | all")
+    selection = input("  Аккаунты: ").strip()
+    indices, error = parse_selection(selection, len(accounts))
+    if error:
+        print(f"  {error}")
+        return
+
+    for index in indices:
+        account = accounts[index]
+        name = account.get("name") or account.get("_folder") or "?"
+        print(f"\n  [{name}] проверяю...")
+        result = claim_rewards(account)
+        status = "OK" if result["ok"] else "ERR"
+        print(f"  [{name}] {status}: {result['message']}")
+
+
 def choose_account(accounts):
     if not accounts:
         print("  Нет аккаунтов.")
@@ -248,6 +344,38 @@ def choose_account(accounts):
         print("  Неверный номер.")
         return None
     return accounts[int(raw) - 1]
+
+
+def parse_selection(selection, count):
+    raw = selection.strip().lower()
+    if raw in ("all", "*", "a", "все"):
+        return list(range(count)), None
+
+    indices = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", part)
+        if match:
+            start, end = int(match.group(1)), int(match.group(2))
+            if start > end:
+                start, end = end, start
+            if start < 1 or end > count:
+                return None, f"Диапазон {part} выходит за пределы 1..{count}"
+            indices.update(range(start - 1, end))
+            continue
+        if part.isdigit():
+            value = int(part)
+            if not 1 <= value <= count:
+                return None, f"Номер {value} выходит за пределы 1..{count}"
+            indices.add(value - 1)
+            continue
+        return None, f"Не понял: {part!r} (примеры: 1, 1-3, 1,3,5, all)"
+
+    if not indices:
+        return None, "Выбор пуст."
+    return sorted(indices), None
 
 
 def main():
@@ -270,7 +398,8 @@ def main():
         print("\n  1. Добавить аккаунт")
         print("  2. Обновить данные аккаунта (новый вход)")
         print("  3. Открыть аккаунт в браузере")
-        print("  4. Выход")
+        print("  4. Claim daily rewards")
+        print("  5. Выход")
 
         choice = input("\n  Выбор: ").strip().lower()
 
@@ -286,7 +415,9 @@ def main():
             account = choose_account(accounts)
             if account:
                 open_in_browser(account)
-        elif choice in ("4", "q", "exit", "quit", "выход"):
+        elif choice in ("4", "c", "claim"):
+            claim_rewards_menu(accounts)
+        elif choice in ("5", "q", "exit", "quit", "выход"):
             print("Выход.")
             break
         else:
