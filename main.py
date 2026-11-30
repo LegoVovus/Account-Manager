@@ -5,14 +5,297 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-import requests
-
 BASE_DIR = Path(__file__).resolve().parent
 ACCOUNTS_DIR = BASE_DIR / "accounts"
 DOMEN = os.getenv("CATPLAY_DOMEN", "catplay.org")
 HOME_URL = f"https://{DOMEN}/"
-CLAIM_URL = f"https://{DOMEN}/api/rewards/claim"
 AUTH_COOKIE = "__Secure-better-auth.session_token"
 LOGIN_TIMEOUT = int(os.getenv("ACCOUNT_MANAGER_TIMEOUT", "600"))
-CLAIM_TIMEOUT = (5, 15)
 
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def load_accounts():
+    accounts = []
+    if not ACCOUNTS_DIR.exists():
+        return accounts
+    for folder in sorted(ACCOUNTS_DIR.iterdir()):
+        data_file = folder / "account.json"
+        if not folder.is_dir() or not data_file.is_file():
+            continue
+        try:
+            data = json.loads(data_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data["_folder"] = folder.name
+                accounts.append(data)
+        except Exception as exc:
+            print(f"  ! Не удалось прочитать {data_file.name}: {exc}")
+    return accounts
+
+
+def print_accounts(accounts):
+    if not accounts:
+        print("  Аккаунтов пока нет.")
+        return
+
+    print(f"  {'#':<4}{'Название':<22}{'Почта':<34}{'Обновлено':<22}")
+    print("  " + "-" * 82)
+    for index, account in enumerate(accounts, start=1):
+        name = str(account.get("name", account.get("_folder", "?")))[:21]
+        email = str(account.get("email") or "-")[:33]
+        updated = str(account.get("updated_at") or "")[:21]
+        print(f"  {index:<4}{name:<22}{email:<34}{updated:<22}")
+
+
+def make_driver():
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options as ChromeOptions
+    from selenium.webdriver.edge.options import Options as EdgeOptions
+
+    errors = []
+    attempts = [
+        ("Chrome", lambda: ChromeOptions()),
+        ("Edge", lambda: EdgeOptions()),
+    ]
+
+    for label, options_factory in attempts:
+        driver = None
+        try:
+            options = options_factory()
+            options.add_argument("--disable-blink-features=AutomationControlled")
+            options.add_experimental_option("excludeSwitches", ["enable-automation"])
+            options.add_experimental_option("useAutomationExtension", False)
+            if label == "Chrome":
+                driver = webdriver.Chrome(options=options)
+            else:
+                driver = webdriver.Edge(options=options)
+
+            try:
+                driver.execute_cdp_cmd(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"},
+                )
+            except Exception:
+                pass
+            return driver, label
+        except Exception as exc:
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+            errors.append(f"{label}: {str(exc)[:160]}")
+
+    raise RuntimeError("Не удалось запустить браузер.\n" + "\n".join(errors))
+
+
+def wait_for_auth_cookie(driver):
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    def logged_in(browser):
+        try:
+            return any(
+                cookie.get("name") == AUTH_COOKIE and cookie.get("value")
+                for cookie in browser.get_cookies()
+            )
+        except Exception:
+            return False
+
+    print(f"\n  Открыт браузер: {HOME_URL}")
+    print("  Войдите или зарегистрируйтесь. Данные сохранятся автоматически после входа.")
+    print(f"  Ожидание до {LOGIN_TIMEOUT} сек. (можно прервать Ctrl+C).\n")
+
+    WebDriverWait(driver, LOGIN_TIMEOUT, poll_frequency=0.5).until(
+        logged_in,
+        "Вход не обнаружен: cookie better auth не появился вовремя",
+    )
+
+
+def fetch_session(driver):
+    script = """
+    const done = arguments[arguments.length - 1];
+    fetch('/api/auth/get-session', {credentials: 'include'})
+      .then(r => r.json())
+      .then(data => done(data))
+      .catch(() => done(null));
+    """
+    try:
+        return driver.execute_async_script(script)
+    except Exception:
+        return None
+
+
+def choose_folder_name(existing=(), allow_existing=False):
+    while True:
+        name = input("  Название аккаунта: ").strip()
+        if not name:
+            print("  Название не может быть пустым.")
+            continue
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._") or "account"
+        if safe in existing and not allow_existing:
+            print("  Такая папка уже есть. Введите другое название.")
+            continue
+        return name, safe
+
+
+def save_account(name, folder_name, driver, session, previous=None):
+    cookies = driver.get_cookies()
+    better_auth = next(
+        (c["value"] for c in cookies if c.get("name") == AUTH_COOKIE and c.get("value")), ""
+    )
+    cf_clearance = next(
+        (c["value"] for c in cookies if c.get("name") == "cf_clearance"), ""
+    )
+
+    user = {}
+    if isinstance(session, dict):
+        user = session.get("user") or {}
+
+    try:
+        user_agent = driver.execute_script("return navigator.userAgent")
+    except Exception:
+        user_agent = ""
+
+    previous = previous or {}
+    data = {
+        "name": name,
+        "email": user.get("email") or previous.get("email") or "",
+        "domen": DOMEN,
+        "user_id": user.get("id") or previous.get("user_id"),
+        "created_at": previous.get("created_at") or now_iso(),
+        "updated_at": now_iso(),
+        "better_auth": better_auth,
+        "cf_clearance": cf_clearance,
+        "user_agent": user_agent,
+        "cookies": cookies,
+        "session": session,
+    }
+
+    folder = ACCOUNTS_DIR / folder_name
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "account.json"
+    temp = target.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    temp.replace(target)
+    return data, target
+
+
+def capture_account(existing=None):
+    driver = None
+    try:
+        driver, browser_label = make_driver()
+        driver.get(HOME_URL)
+        wait_for_auth_cookie(driver)
+        session = fetch_session(driver)
+        name = (existing or {}).get("name")
+        folder_name = (existing or {}).get("_folder")
+
+        if not name or not folder_name:
+            names = {p.name for p in ACCOUNTS_DIR.iterdir() if p.is_dir()} if ACCOUNTS_DIR.exists() else set()
+            name, folder_name = choose_folder_name(names)
+
+        data, target = save_account(name, folder_name, driver, session, existing)
+        print(f"\n  Аккаунт «{data['name']}» сохранён: {target}")
+        if data["email"]:
+            print(f"  Почта: {data['email']}")
+        else:
+            print("  Почта не получена из сессии - проверьте /api/auth/get-session в браузере.")
+    except KeyboardInterrupt:
+        print("\n  Отменено пользователем.")
+    except Exception as exc:
+        print(f"\n  Ошибка: {type(exc).__name__}: {exc}")
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+
+
+def open_in_browser(account):
+    driver = None
+    try:
+        driver, _ = make_driver()
+        driver.get(HOME_URL)
+        for cookie in account.get("cookies") or []:
+            try:
+                driver.add_cookie(cookie)
+            except Exception:
+                pass
+        driver.refresh()
+        print(f"\n  Браузер открыт для «{account.get('name')}». Нажмите Enter, чтобы закрыть.")
+        input()
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        print(f"  Ошибка: {exc}")
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+
+
+def choose_account(accounts):
+    if not accounts:
+        print("  Нет аккаунтов.")
+        return None
+    raw = input("  Номер аккаунта: ").strip()
+    if not raw.isdigit() or not 1 <= int(raw) <= len(accounts):
+        print("  Неверный номер.")
+        return None
+    return accounts[int(raw) - 1]
+
+
+def main():
+    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    accounts = load_accounts()
+
+    if not accounts:
+        answer = input("Аккаунтов нет. Добавить аккаунт? [Y/n]: ").strip().lower()
+        if answer in ("", "y", "yes", "д", "да"):
+            print("\n--- Новый аккаунт ---")
+            capture_account()
+            accounts = load_accounts()
+
+    while True:
+        accounts = load_accounts()
+        print("\n" + "=" * 84)
+        print("Catplay Account Manager")
+        print("=" * 84)
+        print_accounts(accounts)
+        print("\n  1. Добавить аккаунт")
+        print("  2. Обновить данные аккаунта (новый вход)")
+        print("  3. Открыть аккаунт в браузере")
+        print("  4. Выход")
+
+        choice = input("\n  Выбор: ").strip().lower()
+
+        if choice in ("1", "a", "add"):
+            print("\n--- Новый аккаунт ---")
+            capture_account()
+        elif choice in ("2", "u", "update"):
+            account = choose_account(accounts)
+            if account:
+                print(f"\n--- Обновление «{account.get('name')}» ---")
+                capture_account(existing=account)
+        elif choice in ("3", "o", "open"):
+            account = choose_account(accounts)
+            if account:
+                open_in_browser(account)
+        elif choice in ("4", "q", "exit", "quit", "выход"):
+            print("Выход.")
+            break
+        else:
+            print("  Неизвестный пункт меню.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nВыход.")
+        sys.exit(0)
