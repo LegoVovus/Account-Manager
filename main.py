@@ -1,10 +1,3 @@
-"""Catplay Account Manager.
-
-Stores account data (email, cookies, Better Auth token) in accounts/<Name>/.
-Login/registration is done manually in a fresh browser window; after the
-session cookie appears, the data is saved automatically.
-"""
-
 import json
 import os
 import re
@@ -60,7 +53,7 @@ def print_accounts(accounts):
         print(f"  {index:<4}{name:<22}{email:<34}{updated:<22}")
 
 
-def make_driver():
+def make_driver(detach=False):
     from selenium import webdriver
     from selenium.webdriver.chrome.options import Options as ChromeOptions
     from selenium.webdriver.edge.options import Options as EdgeOptions
@@ -78,6 +71,8 @@ def make_driver():
             options.add_argument("--disable-blink-features=AutomationControlled")
             options.add_experimental_option("excludeSwitches", ["enable-automation"])
             options.add_experimental_option("useAutomationExtension", False)
+            if detach:
+                options.add_experimental_option("detach", True)
             if label == "Chrome":
                 driver = webdriver.Chrome(options=options)
             else:
@@ -100,6 +95,13 @@ def make_driver():
             errors.append(f"{label}: {str(exc)[:160]}")
 
     raise RuntimeError("Не удалось запустить браузер.\n" + "\n".join(errors))
+
+
+def ask_keep_browser():
+    answer = input("  Оставить браузер открытым после завершения? [Y/n]: ").strip().lower()
+    if answer in ("n", "no", "н", "нет"):
+        return False
+    return answer in ("", "y", "yes", "д", "да")
 
 
 def wait_for_auth_cookie(driver):
@@ -194,9 +196,11 @@ def save_account(name, folder_name, driver, session, previous=None):
 
 
 def capture_account(existing=None):
+    keep_open = False
     driver = None
     try:
-        driver, browser_label = make_driver()
+        keep_open = ask_keep_browser()
+        driver, browser_label = make_driver(detach=keep_open)
         driver.get(HOME_URL)
         wait_for_auth_cookie(driver)
         session = fetch_session(driver)
@@ -213,12 +217,16 @@ def capture_account(existing=None):
             print(f"  Почта: {data['email']}")
         else:
             print("  Почта не получена из сессии - проверьте /api/auth/get-session в браузере.")
+        if keep_open:
+            print("  Браузер оставлен открытым - можно продолжить работу в нём.")
+        else:
+            print("  Браузер закрыт.")
     except KeyboardInterrupt:
         print("\n  Отменено пользователем.")
     except Exception as exc:
         print(f"\n  Ошибка: {type(exc).__name__}: {exc}")
     finally:
-        if driver is not None:
+        if driver is not None and not keep_open:
             try:
                 driver.quit()
             except Exception:
@@ -226,9 +234,11 @@ def capture_account(existing=None):
 
 
 def open_in_browser(account):
+    keep_open = False
     driver = None
     try:
-        driver, _ = make_driver()
+        keep_open = ask_keep_browser()
+        driver, _ = make_driver(detach=keep_open)
         driver.get(HOME_URL)
         for cookie in account.get("cookies") or []:
             try:
@@ -236,14 +246,18 @@ def open_in_browser(account):
             except Exception:
                 pass
         driver.refresh()
-        print(f"\n  Браузер открыт для «{account.get('name')}». Нажмите Enter, чтобы закрыть.")
-        input()
+        name = account.get("name") or account.get("_folder") or "аккаунт"
+        print(f"\n  Браузер открыт для «{name}».")
+        if keep_open:
+            print("  Он останется открытым после возврата в меню - закрывайте окно вручную.")
+        else:
+            print("  Закрываю браузер...")
     except KeyboardInterrupt:
         pass
     except Exception as exc:
         print(f"  Ошибка: {exc}")
     finally:
-        if driver is not None:
+        if driver is not None and not keep_open:
             try:
                 driver.quit()
             except Exception:
@@ -275,42 +289,69 @@ def build_claim_session(account):
 
 
 def claim_rewards(account):
+    """GET = status, POST = actual claim. The frontend does exactly this."""
     session, error = build_claim_session(account)
     if error:
         return {"ok": False, "message": error}
 
     try:
-        response = session.get(CLAIM_URL, timeout=CLAIM_TIMEOUT)
+        status_response = session.get(CLAIM_URL, timeout=CLAIM_TIMEOUT)
     except requests.RequestException as exc:
-        return {"ok": False, "message": f"ошибка запроса: {exc}"}
+        return {"ok": False, "message": f"ошибка запроса статуса: {exc}"}
 
-    if response.status_code in (401, 403):
-        return {"ok": False, "message": f"HTTP {response.status_code} - нужно обновить вход (пункт 2)"}
-    if response.status_code != 200:
-        text = response.text[:200].replace("\n", " ")
-        return {"ok": False, "message": f"HTTP {response.status_code}: {text}"}
+    if status_response.status_code in (401, 403):
+        return {"ok": False, "message": f"HTTP {status_response.status_code} - нужно обновить вход (пункт 2)"}
+    if status_response.status_code != 200:
+        text = status_response.text[:200].replace("\n", " ")
+        return {"ok": False, "message": f"статус: HTTP {status_response.status_code}: {text}"}
 
     try:
-        data = response.json()
+        status = status_response.json()
     except ValueError:
-        return {"ok": False, "message": "сервер вернул не JSON"}
+        return {"ok": False, "message": "статус: сервер вернул не JSON"}
 
-    can_claim = data.get("canClaim")
-    reward = data.get("rewardAmount", "?")
-    time_remaining = data.get("timeRemaining")
-    next_claim_at = data.get("nextClaimAt")
-
-    if can_claim is True:
-        return {"ok": True, "message": f"получено: {reward}", "data": data}
-    if can_claim is False:
+    time_remaining = status.get("timeRemaining")
+    if status.get("canClaim") is not True:
         extra = ""
         if isinstance(time_remaining, (int, float)) and time_remaining > 0:
             hours = time_remaining / 1000 / 3600
             extra = f", осталось ~{hours:.2f} ч"
-        elif next_claim_at:
-            extra = f", next: {next_claim_at}"
-        return {"ok": True, "message": f"уже забрано{extra}", "data": data}
-    return {"ok": False, "message": f"неожиданный ответ: {data}"}
+        return {"ok": True, "message": f"уже забрано{extra}", "data": status}
+
+    # GET только проверяет доступность. Реальное начисление - через POST.
+    try:
+        claim_response = session.post(CLAIM_URL, timeout=CLAIM_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"ok": False, "message": f"ошибка POST-клейма: {exc}"}
+
+    if claim_response.status_code == 429:
+        try:
+            cooldown = claim_response.json().get("timeRemaining", 0)
+        except ValueError:
+            cooldown = 0
+        hours = (cooldown or 0) / 1000 / 3600
+        return {"ok": True, "message": f"на кулдауне, осталось ~{hours:.2f} ч", "data": status}
+
+    if claim_response.status_code in (401, 403):
+        return {"ok": False, "message": f"HTTP {claim_response.status_code} - нужно обновить вход (пункт 2)"}
+    if claim_response.status_code != 200:
+        text = claim_response.text[:200].replace("\n", " ")
+        return {"ok": False, "message": f"клейм: HTTP {claim_response.status_code}: {text}"}
+
+    try:
+        claimed = claim_response.json()
+    except ValueError:
+        return {"ok": False, "message": "клейм: сервер вернул не JSON"}
+
+    reward = claimed.get("rewardAmount", "?")
+    bonus = claimed.get("prestigeBonus", 0)
+    streak = claimed.get("loginStreak")
+    parts = [f"получено {reward}"]
+    if bonus:
+        parts.append(f"бонус престижа +{bonus}")
+    if streak:
+        parts.append(f"серия {streak} дн.")
+    return {"ok": True, "message": ", ".join(parts), "data": claimed}
 
 
 def claim_rewards_menu(accounts):
@@ -344,6 +385,50 @@ def choose_account(accounts):
         print("  Неверный номер.")
         return None
     return accounts[int(raw) - 1]
+
+
+def copy_to_clipboard(text):
+    try:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        pass
+
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+        root.withdraw()
+        root.clipboard_clear()
+        root.clipboard_append(text)
+        root.update()
+        root.destroy()
+        return True
+    except Exception:
+        return False
+
+
+def copy_better_auth_menu(accounts):
+    if not accounts:
+        print("  Нет аккаунтов.")
+        return
+
+    account = choose_account(accounts)
+    if not account:
+        return
+
+    name = account.get("name") or account.get("_folder") or "?"
+    token = (account.get("better_auth") or "").strip()
+    if not token:
+        print(f"  У аккаунта «{name}» нет сохранённого Better Auth токена.")
+        return
+
+    if copy_to_clipboard(token):
+        print(f"  Better Auth токен аккаунта «{name}» скопирован в буфер обмена.")
+    else:
+        print(f"  Не удалось скопировать в буфер. Токен аккаунта «{name}»:")
+        print(f"  {token}")
+        print("  Скопируйте его вручную.")
 
 
 def parse_selection(selection, count):
@@ -399,7 +484,8 @@ def main():
         print("  2. Обновить данные аккаунта (новый вход)")
         print("  3. Открыть аккаунт в браузере")
         print("  4. Claim daily rewards")
-        print("  5. Выход")
+        print("  5. Скопировать Better Auth токен аккаунта")
+        print("  6. Выход")
 
         choice = input("\n  Выбор: ").strip().lower()
 
@@ -417,7 +503,9 @@ def main():
                 open_in_browser(account)
         elif choice in ("4", "c", "claim"):
             claim_rewards_menu(accounts)
-        elif choice in ("5", "q", "exit", "quit", "выход"):
+        elif choice in ("5", "t", "token", "copy", "копировать"):
+            copy_better_auth_menu(accounts)
+        elif choice in ("6", "q", "exit", "quit", "выход"):
             print("Выход.")
             break
         else:
