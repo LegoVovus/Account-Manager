@@ -21,7 +21,7 @@ HOME_URL = f"https://{DOMEN}/"
 CLAIM_URL = f"https://{DOMEN}/api/rewards/claim"
 TRANSFER_URL = f"https://{DOMEN}/api/transfer"
 TRANSFER_AMOUNT = 10.0
-TRANSFER_LIVE = os.getenv("CATPLAY_TRANSFER_LIVE", "0").strip().lower() in (
+TRANSFER_LIVE = os.getenv("CATPLAY_TRANSFER_LIVE", "1").strip().lower() in (
     "1", "y", "yes", "true", "да",
 )
 AUTH_COOKIE = "__Secure-better-auth.session_token"
