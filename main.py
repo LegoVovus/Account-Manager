@@ -1,3 +1,10 @@
+"""Catplay Account Manager.
+
+Stores account data (email, cookies, Better Auth token) in accounts/<Name>/.
+Login/registration is done manually in a fresh browser window; after the
+session cookie appears, the data is saved automatically.
+"""
+
 import json
 import os
 import re
@@ -12,6 +19,11 @@ ACCOUNTS_DIR = BASE_DIR / "accounts"
 DOMEN = os.getenv("CATPLAY_DOMEN", "catplay.org")
 HOME_URL = f"https://{DOMEN}/"
 CLAIM_URL = f"https://{DOMEN}/api/rewards/claim"
+TRANSFER_URL = f"https://{DOMEN}/api/transfer"
+TRANSFER_AMOUNT = 10.0
+TRANSFER_LIVE = os.getenv("CATPLAY_TRANSFER_LIVE", "0").strip().lower() in (
+    "1", "y", "yes", "true", "да",
+)
 AUTH_COOKIE = "__Secure-better-auth.session_token"
 LOGIN_TIMEOUT = int(os.getenv("ACCOUNT_MANAGER_TIMEOUT", "600"))
 CLAIM_TIMEOUT = (5, 15)
@@ -431,6 +443,106 @@ def copy_better_auth_menu(accounts):
         print("  Скопируйте его вручную.")
 
 
+def account_username(account):
+    user = (account.get("session") or {}).get("user") or {}
+    value = user.get("username") or account.get("username") or ""
+    return str(value).strip().lstrip("@")
+
+
+def send_cash(account, recipient_username, amount, note="", live=False):
+    """POST /api/transfer with type=CASH. Dry-run by default."""
+    if not live:
+        return {"ok": True, "dry": True, "message": "DRY RUN - запрос не отправлялся"}
+
+    session, error = build_claim_session(account)
+    if error:
+        return {"ok": False, "message": error}
+
+    payload = {
+        "recipientUsername": str(recipient_username).strip().lstrip("@"),
+        "type": "CASH",
+        "amount": float(amount),
+    }
+    note = (note or "").strip()
+    if note:
+        payload["note"] = note[:500]
+
+    try:
+        response = session.post(TRANSFER_URL, json=payload, timeout=CLAIM_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"ok": False, "message": f"ошибка запроса: {exc}"}
+
+    if response.status_code in (401, 403):
+        return {"ok": False, "message": f"HTTP {response.status_code} - нужно обновить вход (пункт 2)"}
+    if response.status_code != 200:
+        text = response.text[:200].replace("\n", " ")
+        return {"ok": False, "message": f"HTTP {response.status_code}: {text}"}
+
+    try:
+        data = response.json()
+    except ValueError:
+        return {"ok": False, "message": "сервер вернул не JSON"}
+
+    sent = data.get("amount", amount)
+    recipient = data.get("recipient") or payload["recipientUsername"]
+    try:
+        sent_text = f"{float(sent):.2f}"
+    except (TypeError, ValueError):
+        sent_text = str(sent)
+    return {"ok": True, "message": f"отправлено ${sent_text} → @{recipient}", "data": data}
+
+
+def send_money_menu(accounts):
+    if not accounts:
+        print("  Нет аккаунтов.")
+        return
+
+    print("\n--- Send $10 from all accounts ---")
+    print_accounts(accounts)
+    recipient = choose_account(accounts)
+    if not recipient:
+        return
+
+    recipient_name = recipient.get("name") or recipient.get("_folder") or "?"
+    username = account_username(recipient)
+    if not username:
+        username = input("  Username получателя без @: ").strip().lstrip("@")
+    if not username:
+        print("  Username получателя не указан.")
+        return
+
+    sources = [a for a in accounts if a is not recipient]
+    if not sources:
+        print("  Нет аккаунтов-источников (кроме получателя).")
+        return
+
+    total = len(sources) * TRANSFER_AMOUNT
+    print(f"\n  Получатель: @{username} ({recipient_name})")
+    print(f"  Источников: {len(sources)} x ${TRANSFER_AMOUNT:.2f} = ${total:.2f}")
+    print("  Аккаунт получателя пропускается.")
+
+    live = TRANSFER_LIVE
+    if live:
+        confirm = input("  Реальный перевод. Введите YES для подтверждения: ").strip()
+        if confirm != "YES":
+            print("  Отменено.")
+            return
+    else:
+        print("  DRY RUN: запросы не отправляются. Чтобы включить, установите CATPLAY_TRANSFER_LIVE=1.")
+
+    note = input("  Примечание (Enter чтобы пропустить): ").strip()
+    ok_count = 0
+    for account in sources:
+        name = account.get("name") or account.get("_folder") or "?"
+        print(f"\n  [{name}] отправляю...")
+        result = send_cash(account, username, TRANSFER_AMOUNT, note=note, live=live)
+        status = "OK" if result["ok"] else "ERR"
+        print(f"  [{name}] {status}: {result['message']}")
+        if result["ok"]:
+            ok_count += 1
+    print(f"\n  Готово: {ok_count}/{len(sources)} успешно.")
+
+
 def parse_selection(selection, count):
     raw = selection.strip().lower()
     if raw in ("all", "*", "a", "все"):
@@ -485,7 +597,8 @@ def main():
         print("  3. Открыть аккаунт в браузере")
         print("  4. Claim daily rewards")
         print("  5. Скопировать Better Auth токен аккаунта")
-        print("  6. Выход")
+        print("  6. Отправить $10 со всех аккаунтов выбранному")
+        print("  7. Выход")
 
         choice = input("\n  Выбор: ").strip().lower()
 
@@ -505,7 +618,9 @@ def main():
             claim_rewards_menu(accounts)
         elif choice in ("5", "t", "token", "copy", "копировать"):
             copy_better_auth_menu(accounts)
-        elif choice in ("6", "q", "exit", "quit", "выход"):
+        elif choice in ("6", "s", "send", "перевод", "отправить"):
+            send_money_menu(accounts)
+        elif choice in ("7", "q", "exit", "quit", "выход"):
             print("Выход.")
             break
         else:
